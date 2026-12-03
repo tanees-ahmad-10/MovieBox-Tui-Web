@@ -2,7 +2,7 @@ services:
   - type: web
     name: moviebox-tui-web-engine
     runtime: docker
-    plan: starter
+    plan: free
     rootDir: backend
     dockerfilePath: ./backend/Dockerfile
     healthCheckPath: /health
