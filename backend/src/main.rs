@@ -5,7 +5,10 @@ use axum::{
     Json, Router,
 };
 use moviebox_tui::{
-    providers::models::{CatalogItem, MediaType, ProviderKind, ProviderMediaId},
+    providers::{
+        models::{CatalogItem, MediaDetails, MediaType, ProviderError, ProviderKind, ProviderMediaId, Release},
+        ReleaseProvider,
+    },
     service::MovieBoxService,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,20 @@ struct AppState {
 struct SearchQuery {
     q: String,
     page: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct DetailsQuery {
+    provider: String,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct StreamsQuery {
+    provider: String,
+    id: String,
+    season: Option<usize>,
+    episode: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +67,37 @@ struct AggregatedResult {
     sources: Vec<ProviderMediaId>,
 }
 
+#[derive(Serialize)]
+struct StreamsResponse {
+    ok: bool,
+    provider: String,
+    id: String,
+    season: usize,
+    episode: usize,
+    streams: Vec<StreamOption>,
+}
+
+#[derive(Serialize)]
+struct StreamOption {
+    index: usize,
+    filename: String,
+    quality: Option<String>,
+    codec: Option<String>,
+    language: Option<String>,
+    size_bytes: Option<u64>,
+    season: Option<usize>,
+    episode: Option<usize>,
+    sources: Vec<String>,
+}
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
+    (status, Json(serde_json::json!({"ok": false, "message": message.into()})))
+}
+
+fn parse_provider(value: &str) -> Result<ProviderKind, (StatusCode, Json<serde_json::Value>)> {
+    ProviderKind::parse(value).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Unknown provider."))
+}
+
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         ok: true,
@@ -64,16 +112,10 @@ async fn search(
 ) -> Result<Json<SearchResponse>, (StatusCode, Json<serde_json::Value>)> {
     let query = params.q.trim().to_string();
     if query.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok":false,"message":"Enter a title to search."})),
-        ));
+        return Err(api_error(StatusCode::BAD_REQUEST, "Enter a title to search."));
     }
     if query.chars().count() > 120 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok":false,"message":"Search query is too long."})),
-        ));
+        return Err(api_error(StatusCode::BAD_REQUEST, "Search query is too long."));
     }
 
     let page = params.page.unwrap_or(1).clamp(1, 100);
@@ -146,6 +188,107 @@ async fn search(
     }))
 }
 
+async fn details(
+    State(state): State<AppState>,
+    Query(params): Query<DetailsQuery>,
+) -> Result<Json<MediaDetails>, (StatusCode, Json<serde_json::Value>)> {
+    let provider = parse_provider(&params.provider)?;
+    let id = params.id.trim();
+    if id.is_empty() || id.len() > 512 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "A valid media ID is required."));
+    }
+
+    match timeout(Duration::from_secs(20), state.service.details_typed(provider, id)).await {
+        Ok(Ok(details)) => Ok(Json(details)),
+        Ok(Err(error)) => {
+            tracing::warn!(%provider, %error, "Media details request failed");
+            Err(api_error(StatusCode::BAD_GATEWAY, error.user_message(provider)))
+        }
+        Err(_) => Err(api_error(StatusCode::GATEWAY_TIMEOUT, "The provider took too long to return details.")),
+    }
+}
+
+async fn load_releases(
+    state: &AppState,
+    provider: ProviderKind,
+    id: &str,
+    season: usize,
+    episode: usize,
+) -> Result<Vec<Release>, ProviderError> {
+    match provider {
+        ProviderKind::MovieBox => {
+            ReleaseProvider::episode_streams(&state.service.client, id, season, episode).await
+        }
+        ProviderKind::FourKHdHub => {
+            let client = state.service.fourk_client.as_ref().ok_or_else(|| {
+                ProviderError::Unavailable("4KHDHub is unavailable".to_string())
+            })?;
+            ReleaseProvider::episode_streams(client, id, season, episode).await
+        }
+        ProviderKind::Dramachi => {
+            ReleaseProvider::episode_streams(&state.service.dramachi_client, id, season, episode).await
+        }
+        ProviderKind::BdixCircleFtp => {
+            ReleaseProvider::episode_streams(&state.service.circleftp_client, id, season, episode).await
+        }
+        ProviderKind::BdixDhakaFlix => {
+            ReleaseProvider::episode_streams(&state.service.dhakaflix_client, id, season, episode).await
+        }
+        ProviderKind::Addons => Err(ProviderError::Unavailable(
+            "Addon streams require an installed addon configuration.".to_string(),
+        )),
+    }
+}
+
+async fn streams(
+    State(state): State<AppState>,
+    Query(params): Query<StreamsQuery>,
+) -> Result<Json<StreamsResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let provider = parse_provider(&params.provider)?;
+    let id = params.id.trim();
+    if id.is_empty() || id.len() > 512 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "A valid media ID is required."));
+    }
+    let season = params.season.unwrap_or(0);
+    let episode = params.episode.unwrap_or(0);
+    if season > 1000 || episode > 10000 || ((season == 0) != (episode == 0)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Season and episode must both be zero for movies or positive for episodes."));
+    }
+
+    let releases = match timeout(
+        Duration::from_secs(30),
+        load_releases(&state, provider, id, season, episode),
+    ).await {
+        Ok(Ok(releases)) => releases,
+        Ok(Err(error)) => {
+            tracing::warn!(%provider, %error, "Stream discovery failed");
+            return Err(api_error(StatusCode::BAD_GATEWAY, error.user_message(provider)));
+        }
+        Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Stream discovery timed out.")),
+    };
+
+    let streams = releases.into_iter().enumerate().map(|(index, release)| StreamOption {
+        index,
+        filename: release.filename,
+        quality: release.quality,
+        codec: release.codec,
+        language: release.language,
+        size_bytes: release.size_bytes,
+        season: release.season,
+        episode: release.episode,
+        sources: release.mirrors.into_iter().map(|mirror| mirror.label).collect(),
+    }).collect();
+
+    Ok(Json(StreamsResponse {
+        ok: true,
+        provider: provider.cache_key().to_string(),
+        id: id.to_string(),
+        season,
+        episode,
+        streams,
+    }))
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -173,6 +316,8 @@ async fn main() {
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/search", get(search))
+        .route("/api/details", get(details))
+        .route("/api/streams", get(streams))
         .with_state(state)
         .layer(cors)
         .layer(TraceLayer::new_for_http());
