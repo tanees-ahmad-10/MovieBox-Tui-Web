@@ -108,10 +108,6 @@ struct PlaybackResponse {
     provider: String,
     filename: String,
     source_label: String,
-    url: String,
-    headers: Vec<(String, String)>,
-    subtitle: Option<String>,
-    max_height: Option<u64>,
 }
 
 fn api_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
@@ -320,10 +316,6 @@ async fn playback(
         provider: source.provider.cache_key().to_string(),
         filename: release.filename.clone(),
         source_label: source.source_label,
-        url: source.url,
-        headers: source.headers,
-        subtitle: source.subtitle,
-        max_height: source.max_height.or(max_height),
     }))
 }
 
