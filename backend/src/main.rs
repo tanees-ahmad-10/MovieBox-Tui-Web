@@ -1,6 +1,8 @@
 use axum::{
+    body::Body,
     extract::{Query, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    response::Response,
     routing::get,
     Json, Router,
 };
@@ -19,6 +21,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 #[derive(Clone)]
 struct AppState {
     service: Arc<MovieBoxService>,
+    http: reqwest::Client,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +327,122 @@ async fn playback(
     }))
 }
 
+async fn stream_proxy(
+    State(state): State<AppState>,
+    Query(params): Query<PlaybackQuery>,
+    request_headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let provider = parse_provider(&params.provider)?;
+    let id = params.id.trim();
+    if id.is_empty() || id.len() > 512 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "A valid media ID is required."));
+    }
+    let season = params.season.unwrap_or(0);
+    let episode = params.episode.unwrap_or(0);
+    if season > 1000 || episode > 10000 || ((season == 0) != (episode == 0)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Season and episode must both be zero for movies or positive for episodes."));
+    }
+
+    let releases = match timeout(
+        Duration::from_secs(30),
+        load_releases(&state, provider, id, season, episode),
+    ).await {
+        Ok(Ok(releases)) => releases,
+        Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.user_message(provider))),
+        Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Stream discovery timed out.")),
+    };
+    let release = releases.get(params.index).ok_or_else(|| {
+        api_error(StatusCode::NOT_FOUND, "The selected release is no longer available. Refresh releases and try again.")
+    })?;
+    let max_height = Some(release.resolution_u64()).filter(|height| *height > 0);
+
+    let source: PlaybackSource = if provider == ProviderKind::FourKHdHub {
+        let client = state.service.fourk_client.as_ref().ok_or_else(|| {
+            api_error(StatusCode::BAD_GATEWAY, "4KHDHub is unavailable.")
+        })?;
+        match timeout(Duration::from_secs(20), client.resolve_release(release, ResolutionIntent::Playback)).await {
+            Ok(Ok(source)) => source,
+            Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.to_string())),
+            Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Playback source resolution timed out.")),
+        }
+    } else {
+        let mirror = release.mirrors.first().ok_or_else(|| {
+            api_error(StatusCode::BAD_GATEWAY, "No playable source was returned for this release.")
+        })?;
+        PlaybackSource {
+            provider,
+            url: mirror.resolver_url.clone(),
+            headers: mirror.headers.clone(),
+            subtitle: None,
+            source_label: mirror.label.clone(),
+            max_height,
+        }
+    };
+
+    let parsed_url = reqwest::Url::parse(&source.url)
+        .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "The provider returned an invalid stream URL."))?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none()
+        || parsed_url.username() != "" || parsed_url.password().is_some()
+    {
+        return Err(api_error(StatusCode::BAD_GATEWAY, "The provider returned an unsupported stream URL."));
+    }
+
+    let mut upstream_request = state.http.get(parsed_url);
+    for (name, value) in &source.headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "range" | "if-range") {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            upstream_request = upstream_request.header(header_name, header_value);
+        }
+    }
+    for name in [header::RANGE, header::IF_RANGE] {
+        if let Some(value) = request_headers.get(&name) {
+            if let Ok(value) = reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+                upstream_request = upstream_request.header(name.as_str(), value);
+            }
+        }
+    }
+
+    let upstream = match timeout(Duration::from_secs(35), upstream_request.send()).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!(%provider, %error, "Upstream stream request failed");
+            return Err(api_error(StatusCode::BAD_GATEWAY, "The video source could not be reached."));
+        }
+        Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "The video source took too long to respond.")),
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let upstream_headers = upstream.headers().clone();
+    let body = Body::from_stream(upstream.bytes_stream());
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Accept-Ranges, Content-Range, Content-Length, Content-Type");
+
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(value) = upstream_headers.get(&name) {
+            response = response.header(name, value);
+        }
+    }
+
+    response.body(body).map_err(|_| {
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not create the playback response.")
+    })
+}
+
 async fn streams(
     State(state): State<AppState>,
     Query(params): Query<StreamsQuery>,
@@ -392,10 +511,17 @@ async fn main() {
     let cors = CorsLayer::new()
         .allow_origin(allowed_origins)
         .allow_methods([Method::GET, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE, header::RANGE, header::IF_RANGE])
+        .expose_headers([header::ACCEPT_RANGES, header::CONTENT_RANGE, header::CONTENT_LENGTH, header::CONTENT_TYPE]);
 
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .expect("build playback HTTP client");
     let state = AppState {
         service: Arc::new(MovieBoxService::new()),
+        http,
     };
     let app = Router::new()
         .route("/health", get(health))
@@ -403,6 +529,7 @@ async fn main() {
         .route("/api/details", get(details))
         .route("/api/streams", get(streams))
         .route("/api/playback", get(playback))
+        .route("/api/stream", get(stream_proxy))
         .with_state(state)
         .layer(cors)
         .layer(TraceLayer::new_for_http());
