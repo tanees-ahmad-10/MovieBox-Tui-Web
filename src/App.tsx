@@ -8,6 +8,7 @@ type Episode = { season: number; number: number; title?: string | null; overview
 type Season = { number: number; episodes: Episode[] };
 type MediaDetails = { title: string; media_type: 'movie' | 'series'; year?: string | null; description?: string | null; tagline?: string | null; imdb_rating?: string | null; director?: string | null; stars?: string | null; poster_url?: string | null; duration?: string | null; genres: string[]; seasons: Season[]; dubs: { subject_id: string; language: string; label: string }[] };
 type Stream = { index: number; filename: string; quality?: string | null; codec?: string | null; language?: string | null; size_bytes?: number | null; sources: string[] };
+type PlaybackPayload = { ok: boolean; url?: string; headers?: [string, string][]; source_label?: string; filename?: string; message?: string };
 const providerLabel = (p: string) => ({ moviebox: 'MovieBox', fourkhdhub: '4KHDHub', dramachi: 'Dramachi', bdix_circleftp: 'CircleFTP', bdix_dhakaflix: 'DhakaFlix' } as Record<string,string>)[p] || p;
 const prettySize = (n?: number | null) => n ? n > 1024 ** 3 ? (n / 1024 ** 3).toFixed(2) + ' GB' : (n / 1024 ** 2).toFixed(0) + ' MB' : 'Size unknown';
 
@@ -25,11 +26,14 @@ export default function App() {
   const [streamBusy, setStreamBusy] = useState(false);
   const [season, setSeason] = useState(1);
   const [episode, setEpisode] = useState(1);
+  const [playbackBusy, setPlaybackBusy] = useState(false);
+  const [playbackUrl, setPlaybackUrl] = useState('');
+  const [playbackNotice, setPlaybackNotice] = useState('');
 
   async function search(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!query.trim()) return;
-    setBusy(true); setMessage(''); setFailed(false); setResults([]); setActive(null); setStreams([]);
+    setBusy(true); setMessage(''); setFailed(false); setResults([]); setActive(null); setStreams([]); setPlaybackUrl(''); setPlaybackNotice('');
     try {
       const r = await fetch('/api/search?q=' + encodeURIComponent(query.trim()));
       const d: SearchPayload = await r.json();
@@ -68,7 +72,7 @@ export default function App() {
   }
 
   async function loadStreams(source: ProviderSource, s: number, ep: number) {
-    setStreamBusy(true); setStreams([]);
+    setStreamBusy(true); setStreams([]); setPlaybackUrl(''); setPlaybackNotice('');
     try {
       const url = '/api/streams?provider=' + encodeURIComponent(source.provider) + '&id=' + encodeURIComponent(source.value) + '&season=' + s + '&episode=' + ep;
       const r = await fetch(url); const d = await r.json();
@@ -79,6 +83,24 @@ export default function App() {
       setMessage(err instanceof Error ? err.message : 'Could not discover streams.');
       setFailed(true);
     } finally { setStreamBusy(false); }
+  }
+
+  async function playRelease(stream: Stream) {
+    if (!activeSource) return;
+    setPlaybackBusy(true); setPlaybackUrl(''); setPlaybackNotice('Resolving the selected release…');
+    try {
+      const url = '/api/playback?provider=' + encodeURIComponent(activeSource.provider) + '&id=' + encodeURIComponent(activeSource.value) + '&index=' + stream.index + '&season=' + (active?.media_type === 'series' ? season : 0) + '&episode=' + (active?.media_type === 'series' ? episode : 0);
+      const r = await fetch(url); const d: PlaybackPayload = await r.json();
+      if (!r.ok || !d.ok || !d.url) throw new Error(d.message || 'Could not resolve this release.');
+      if (d.headers?.length) {
+        setPlaybackNotice('Source resolved (' + (d.source_label || 'provider') + '), but it requires request headers. A secure browser playback proxy is needed before this source can play here.');
+        return;
+      }
+      setPlaybackUrl(d.url);
+      setPlaybackNotice('Source resolved: ' + (d.source_label || 'automatic provider') + '. If the browser cannot play this format, the next step is HLS/DASH support or a playback proxy.');
+    } catch (err) {
+      setPlaybackNotice(err instanceof Error ? err.message : 'Playback resolution failed.');
+    } finally { setPlaybackBusy(false); }
   }
 
   const chosenSeason = active?.seasons?.find(s => s.number === season);
@@ -92,8 +114,8 @@ export default function App() {
     {(detailBusy || active) && <section className="detailPanel"><button className="backButton" onClick={()=>{setActive(null);setStreams([])}}><ChevronLeft size={15}/> Back to results</button>
       {detailBusy ? <div className="loadingState"><LoaderCircle className="spin"/> Loading media details…</div> : active && <div className="detailLayout"><div className="detailPoster">{active.poster_url && <img src={active.poster_url} alt=""/>}</div><div className="detailContent"><div className="kicker">MEDIA DETAILS · {activeSource ? providerLabel(activeSource.provider) : 'AUTO'}</div><h2>{active.title}</h2><div className="meta">{active.year || 'Release year unavailable'} {active.duration && ' · ' + active.duration} {active.imdb_rating && <span><Star size={13}/> {active.imdb_rating}</span>}</div>{active.tagline && <p className="tagline">{active.tagline}</p>}<p className="description">{active.description || 'No description supplied by this provider.'}</p>{active.genres?.length>0&&<div className="chips">{active.genres.map(g=><span key={g}>{g}</span>)}</div>}{active.dubs?.length>0&&<p className="muted">Audio options: {active.dubs.map(d=>d.label || d.language).join(', ')}</p>}
         {active.seasons?.length>0 && <div className="episodePicker"><label>Season <select value={season} onChange={e=>{const s=Number(e.target.value);setSeason(s);const first=active.seasons.find(x=>x.number===s)?.episodes?.[0];if(first){setEpisode(first.number);if(activeSource)loadStreams(activeSource,s,first.number)}}}>{active.seasons.map(s=><option key={s.number} value={s.number}>{s.number}</option>)}</select></label><label>Episode <select value={episode} onChange={e=>{const ep=Number(e.target.value);setEpisode(ep);if(activeSource)loadStreams(activeSource,season,ep)}}>{(chosenSeason?.episodes||[]).map(ep=><option key={ep.number} value={ep.number}>{ep.number}{ep.title?' · '+ep.title:''}</option>)}</select></label></div>}
-        <div className="releaseHead"><strong>Available releases</strong><small>{streamBusy?'Discovering…':streams.length+' found'}</small></div>{streamBusy?<div className="loadingState"><LoaderCircle className="spin"/> Discovering releases…</div>:streams.length>0?<div className="releaseList">{streams.map(s=><div className="release" key={s.index}><div><strong>{s.quality || 'Quality unknown'}</strong><small>{s.filename}</small><small>{s.language || 'Audio unknown'} · {s.codec || 'Codec unknown'} · {prettySize(s.size_bytes)}</small></div><span>{s.sources.join(', ') || 'Source discovered'}</span></div>)}</div>:<p className="muted">Choose an episode or wait for release discovery.</p>}
-        <div className="playerNotice"><Play size={16}/><span>Stream discovery is connected. Browser playback is the next integration step: the current engine response exposes release metadata, not a browser-ready media URL yet.</span></div>
+        <div className="releaseHead"><strong>Available releases</strong><small>{streamBusy?'Discovering…':streams.length+' found'}</small></div>{streamBusy?<div className="loadingState"><LoaderCircle className="spin"/> Discovering releases…</div>:streams.length>0?<div className="releaseList">{streams.map(s=><div className="release" key={s.index}><div><strong>{s.quality || 'Quality unknown'}</strong><small>{s.filename}</small><small>{s.language || 'Audio unknown'} · {s.codec || 'Codec unknown'} · {prettySize(s.size_bytes)}</small></div><span>{s.sources.join(', ') || 'Source discovered'}</span><button className="playRelease" onClick={()=>playRelease(s)} disabled={playbackBusy}>{playbackBusy?<LoaderCircle className="spin" size={15}/>:<Play size={15}/>} Play</button></div>)}</div>:<p className="muted">Choose an episode or wait for release discovery.</p>}
+        {playbackNotice && <div className="playerNotice"><Play size={16}/><span>{playbackNotice}</span></div>}{playbackUrl && <div className="browserPlayer"><video controls playsInline preload="metadata" src={playbackUrl}>Your browser does not support this video format.</video></div>}
       </div></div>}
     </section>}
     <section className="workflow"><div className="kicker">AUTOMATIC SOURCE WORKFLOW</div><div className="steps"><div className="step active"><i>01</i><div><strong>Search</strong><small>Live providers</small></div></div><div className="line"/><div className="step"><i>02</i><div><strong>Resolve</strong><small>Automatic fallback</small></div></div><div className="line"/><div className="step"><i>03</i><div><strong>Customize</strong><small>Audio & subtitles</small></div></div><div className="line"/><div className="step"><i><Play size={12}/></i><div><strong>Play or save</strong><small>In browser</small></div></div></div></section>
