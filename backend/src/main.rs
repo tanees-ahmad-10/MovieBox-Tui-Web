@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
 };
 use moviebox_tui::{
-    providers::models::{CatalogItem, ProviderKind},
+    providers::models::{CatalogItem, MediaType, ProviderKind, ProviderMediaId},
     service::MovieBoxService,
 };
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ struct SearchQuery {
 struct SearchResponse {
     ok: bool,
     query: String,
-    results: Vec<CatalogItem>,
+    results: Vec<AggregatedResult>,
     providers_checked: Vec<String>,
     providers_failed: Vec<String>,
 }
@@ -38,6 +38,16 @@ struct HealthResponse {
     ok: bool,
     service: &'static str,
     upstream: &'static str,
+}
+
+#[derive(Serialize)]
+struct AggregatedResult {
+    title: String,
+    media_type: MediaType,
+    year: Option<String>,
+    poster_url: Option<String>,
+    season_count: Option<usize>,
+    sources: Vec<ProviderMediaId>,
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -99,27 +109,38 @@ async fn search(
         }
     }
 
-    // Keep the same title when multiple providers return it, but retain all
-    // provider-specific IDs so the client can offer source fallback later.
-    results.sort_by(|a, b| {
-        a.title.to_lowercase().cmp(&b.title.to_lowercase())
-            .then_with(|| a.year.cmp(&b.year))
-    });
-    let mut seen = std::collections::HashSet::new();
-    results.retain(|item| {
-        let key = format!(
-            "{}|{}|{}",
-            item.title.trim().to_lowercase(),
-            item.year.as_deref().unwrap_or(""),
-            item.media_type as u8
-        );
-        seen.insert(key)
-    });
+    // Merge equivalent titles while retaining each provider's own media ID.
+    let mut merged: Vec<AggregatedResult> = Vec::new();
+    for item in results {
+        let key_title = item.title.trim().to_lowercase();
+        if let Some(existing) = merged.iter_mut().find(|entry| {
+            entry.title.trim().to_lowercase() == key_title
+                && entry.year == item.year
+                && entry.media_type == item.media_type
+        }) {
+            if !existing.sources.iter().any(|source| source == &item.id) {
+                existing.sources.push(item.id);
+            }
+            if existing.poster_url.is_none() {
+                existing.poster_url = item.poster_url;
+            }
+        } else {
+            merged.push(AggregatedResult {
+                title: item.title,
+                media_type: item.media_type,
+                year: item.year,
+                poster_url: item.poster_url,
+                season_count: item.season_count,
+                sources: vec![item.id],
+            });
+        }
+    }
+    merged.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
 
     Ok(Json(SearchResponse {
         ok: true,
         query,
-        results,
+        results: merged,
         providers_checked,
         providers_failed,
     }))
@@ -145,7 +166,7 @@ async fn main() {
         .unwrap_or_else(|_| "https://moviebox-tui-web-chi.vercel.app,http://localhost:5173".into());
     let allowed_origins: Vec<HeaderValue> = origins
         .split(',')
-        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .filter_map(|origin| origin.trim().parse::<HeaderValue>().ok())
         .collect();
     let cors = CorsLayer::new()
         .allow_origin(allowed_origins)
