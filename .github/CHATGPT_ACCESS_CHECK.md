@@ -1,0 +1,1 @@
+Temporary write-access verification. This file is safe to remove after the test.
