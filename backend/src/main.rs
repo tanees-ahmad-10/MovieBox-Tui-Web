@@ -189,4 +189,63 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind API");
     tracing::info!(%addr, "MovieBox web engine listening");
     axum::serve(listener, app).await.expect("serve API");
+}    // Keep provider-specific IDs intact. The frontend can group duplicate titles
+    // while retaining every provider result as a fallback source.
+    results.sort_by(|a, b| {
+        a.title.to_lowercase().cmp(&b.title.to_lowercase())
+            .then_with(|| a.year.cmp(&b.year))
+    });
+
+    Ok(Json(SearchResponse {
+        ok: true,
+        query,
+        results: merged,
+        providers_checked,
+        providers_failed,
+    }))
+}
+
+async fn futures_join<F, T>(futures: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    futures::future::join_all(futures).await
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let origins = std::env::var("CORS_ORIGINS")
+        .unwrap_or_else(|_| "https://moviebox-tui-web-chi.vercel.app,http://localhost:5173".into());
+    let allowed_origins: Vec<HeaderValue> = origins
+        .split(',')
+        .filter_map(|origin| origin.trim().parse::<HeaderValue>().ok())
+        .collect();
+    let cors = CorsLayer::new()
+        .allow_origin(allowed_origins)
+        .allow_methods([Method::GET, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
+
+    let state = AppState {
+        service: Arc::new(MovieBoxService::new()),
+    };
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/api/search", get(search))
+        .with_state(state)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
+
+    let addr: SocketAddr = format!("0.0.0.0:{}", std::env::var("PORT").unwrap_or_else(|_| "8080".into()))
+        .parse()
+        .expect("valid bind address");
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind API");
+    tracing::info!(%addr, "MovieBox web engine listening");
+    axum::serve(listener, app).await.expect("serve API");
 }
