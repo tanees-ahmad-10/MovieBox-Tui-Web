@@ -6,7 +6,7 @@ use axum::{
 };
 use moviebox_tui::{
     providers::{
-        models::{CatalogItem, MediaDetails, MediaType, ProviderError, ProviderKind, ProviderMediaId, Release},
+        models::{CatalogItem, MediaDetails, MediaType, PlaybackSource, ProviderError, ProviderKind, ProviderMediaId, Release, ResolutionIntent},
         ReleaseProvider,
     },
     service::MovieBoxService,
@@ -37,6 +37,15 @@ struct DetailsQuery {
 struct StreamsQuery {
     provider: String,
     id: String,
+    season: Option<usize>,
+    episode: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct PlaybackQuery {
+    provider: String,
+    id: String,
+    index: usize,
     season: Option<usize>,
     episode: Option<usize>,
 }
@@ -88,6 +97,18 @@ struct StreamOption {
     season: Option<usize>,
     episode: Option<usize>,
     sources: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PlaybackResponse {
+    ok: bool,
+    provider: String,
+    filename: String,
+    source_label: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    subtitle: Option<String>,
+    max_height: Option<u64>,
 }
 
 fn api_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
@@ -240,6 +261,69 @@ async fn load_releases(
     }
 }
 
+async fn playback(
+    State(state): State<AppState>,
+    Query(params): Query<PlaybackQuery>,
+) -> Result<Json<PlaybackResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let provider = parse_provider(&params.provider)?;
+    let id = params.id.trim();
+    if id.is_empty() || id.len() > 512 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "A valid media ID is required."));
+    }
+    let season = params.season.unwrap_or(0);
+    let episode = params.episode.unwrap_or(0);
+    if season > 1000 || episode > 10000 || ((season == 0) != (episode == 0)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Season and episode must both be zero for movies or positive for episodes."));
+    }
+
+    let releases = match timeout(
+        Duration::from_secs(30),
+        load_releases(&state, provider, id, season, episode),
+    ).await {
+        Ok(Ok(releases)) => releases,
+        Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.user_message(provider))),
+        Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Stream discovery timed out.")),
+    };
+    let release = releases.get(params.index).ok_or_else(|| {
+        api_error(StatusCode::NOT_FOUND, "The selected release is no longer available. Refresh releases and try again.")
+    })?;
+    let max_height = Some(release.resolution_u64()).filter(|height| *height > 0);
+
+    let source: PlaybackSource = if provider == ProviderKind::FourKHdHub {
+        let client = state.fourk_client.as_ref().ok_or_else(|| {
+            api_error(StatusCode::BAD_GATEWAY, "4KHDHub is unavailable.")
+        })?;
+        match timeout(Duration::from_secs(20), client.resolve_release(release, ResolutionIntent::Playback)).await {
+            Ok(Ok(source)) => source,
+            Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.to_string())),
+            Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Playback source resolution timed out.")),
+        }
+    } else {
+        let mirror = release.mirrors.first().ok_or_else(|| {
+            api_error(StatusCode::BAD_GATEWAY, "No playable source was returned for this release.")
+        })?;
+        PlaybackSource {
+            provider,
+            url: mirror.resolver_url.clone(),
+            headers: mirror.headers.clone(),
+            subtitle: None,
+            source_label: mirror.label.clone(),
+            max_height,
+        }
+    };
+
+    Ok(Json(PlaybackResponse {
+        ok: true,
+        provider: source.provider.cache_key().to_string(),
+        filename: release.filename.clone(),
+        source_label: source.source_label,
+        url: source.url,
+        headers: source.headers,
+        subtitle: source.subtitle,
+        max_height: source.max_height.or(max_height),
+    }))
+}
+
 async fn streams(
     State(state): State<AppState>,
     Query(params): Query<StreamsQuery>,
@@ -318,6 +402,7 @@ async fn main() {
         .route("/api/search", get(search))
         .route("/api/details", get(details))
         .route("/api/streams", get(streams))
+        .route("/api/playback", get(playback))
         .with_state(state)
         .layer(cors)
         .layer(TraceLayer::new_for_http());
