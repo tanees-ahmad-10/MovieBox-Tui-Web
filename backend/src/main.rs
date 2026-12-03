@@ -290,7 +290,7 @@ async fn playback(
     let max_height = Some(release.resolution_u64()).filter(|height| *height > 0);
 
     let source: PlaybackSource = if provider == ProviderKind::FourKHdHub {
-        let client = state.fourk_client.as_ref().ok_or_else(|| {
+        let client = state.service.fourk_client.as_ref().ok_or_else(|| {
             api_error(StatusCode::BAD_GATEWAY, "4KHDHub is unavailable.")
         })?;
         match timeout(Duration::from_secs(20), client.resolve_release(release, ResolutionIntent::Playback)).await {
