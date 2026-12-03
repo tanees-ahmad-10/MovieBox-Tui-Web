@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 axum = "0.8"
 futures = "0.3"
-moviebox_tui = { git = "https://github.com/mesamirh/MovieBox-Tui.git" }
+moviebox_tui = { package = "moviebox-tui", git = "https://github.com/mesamirh/MovieBox-Tui.git" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
