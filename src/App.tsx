@@ -13,6 +13,7 @@ const prettySize = (n?: number | null) => n ? n > 1024 ** 3 ? (n / 1024 ** 3).to
 
 export default function App() {
   const [query, setQuery] = useState('');
+  const [provider, setProvider] = useState('moviebox');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [failed, setFailed] = useState(false);
@@ -34,7 +35,7 @@ export default function App() {
     if (!query.trim()) return;
     setBusy(true); setMessage(''); setFailed(false); setResults([]); setActive(null); setStreams([]); setPlaybackUrl(''); setPlaybackNotice('');
     try {
-      const r = await fetch('/api/search?q=' + encodeURIComponent(query.trim()));
+      const r = await fetch('/api/search?q=' + encodeURIComponent(query.trim()) + '&provider=' + encodeURIComponent(provider));
       const d: SearchPayload = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.message || 'Search service unavailable');
       setResults(d.results || []); setChecked(d.providers_checked || []);
@@ -108,8 +109,8 @@ export default function App() {
   return <main className="shell">
     <header><a className="brand" href="/"><i><Clapperboard size={19}/></i>moviebox<span>.</span><b>WEB</b></a><div className="right"><label><i/> ENGINE CONNECTED VIA API</label><a href="https://github.com/tanees-ahmad-10/MovieBox-Tui-Web">GitHub ↗</a></div></header>
     <section className="hero"><div className="eyebrow"><Sparkles size={13}/> YOUR NEXT WATCH STARTS HERE</div><h1>Find something<br/><em>worth watching.</em></h1><p>Search real movie and TV catalogs through the MovieBox engine. Provider selection and fallback happen automatically.</p>
-      <form onSubmit={search}><Search size={20}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search movies, series, anime..." aria-label="Search"/>{query&&<button type="button" className="clear" onClick={()=>{setQuery('');setMessage('');setResults([])}}><X size={17}/></button>}<button className="submit" disabled={!query.trim()||busy}>{busy?<LoaderCircle className="spin"/>:<>Search <ArrowRight size={16}/></>}</button></form>
-      {message&&<div className={failed?'error':'notice'}>{message}</div>}<small className="hint"><Command size={13}/> Search across enabled MovieBox-TUI providers</small>
+      <form onSubmit={search}><Search size={20}/><select className="providerSelect" value={provider} onChange={e=>setProvider(e.target.value)} aria-label="Search provider"><option value="moviebox">MovieBox</option><option value="fourkhdhub">4KHDHub</option><option value="dramachi">Dramachi</option><option value="bdix_circleftp">CircleFTP</option><option value="bdix_dhakaflix">DhakaFlix</option></select><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search movies, series, anime..." aria-label="Search"/>{query&&<button type="button" className="clear" onClick={()=>{setQuery('');setMessage('');setResults([])}}><X size={17}/></button>}<button className="submit" disabled={!query.trim()||busy}>{busy?<LoaderCircle className="spin"/>:<>Search <ArrowRight size={16}/></>}</button></form>
+      {message&&<div className={failed?'error':'notice'}>{message}</div>}<small className="hint"><Command size={13}/> Search one provider at a time. Choose your source before searching.</small>
     </section>
     {results.length > 0 && <section className="resultsSection"><div className="sectionHead"><div><div className="kicker">LIVE ENGINE RESULTS</div><h2>Search results</h2></div><small>{checked.length} providers checked</small></div><div className="resultGrid">{results.map((item,i)=><button className="resultCard" key={item.title + i} onClick={()=>openTitle(item)}><div className="poster">{item.poster_url?<img src={item.poster_url} alt="" loading="lazy"/>:<Film size={30}/>}<span>{item.media_type.toLowerCase() === 'series' ? 'SERIES' : 'MOVIE'}</span></div><div className="resultInfo"><strong>{item.title}</strong><small>{item.year || 'Year unknown'} · {item.sources.length} source{item.sources.length===1?'':'s'}</small></div></button>)}</div></section>}
     {(detailBusy || active) && <section className="detailPanel"><button className="backButton" onClick={()=>{setActive(null);setStreams([])}}><ChevronLeft size={15}/> Back to results</button>
