@@ -9,7 +9,6 @@ use axum::{
 use moviebox_tui::{
     providers::{
         models::{CatalogItem, MediaDetails, MediaType, PlaybackSource, ProviderError, ProviderKind, ProviderMediaId, Release, ResolutionIntent},
-        ReleaseProvider,
     },
     service::MovieBoxService,
 };
@@ -260,29 +259,7 @@ async fn load_releases(
     season: usize,
     episode: usize,
 ) -> Result<Vec<Release>, ProviderError> {
-    match provider {
-        ProviderKind::MovieBox => {
-            ReleaseProvider::episode_streams(&state.service.client, id, season, episode).await
-        }
-        ProviderKind::FourKHdHub => {
-            let client = state.service.fourk_client.as_ref().ok_or_else(|| {
-                ProviderError::Unavailable("4KHDHub is unavailable".to_string())
-            })?;
-            ReleaseProvider::episode_streams(client, id, season, episode).await
-        }
-        ProviderKind::Dramachi => {
-            ReleaseProvider::episode_streams(&state.service.dramachi_client, id, season, episode).await
-        }
-        ProviderKind::BdixCircleFtp => {
-            ReleaseProvider::episode_streams(&state.service.circleftp_client, id, season, episode).await
-        }
-        ProviderKind::BdixDhakaFlix => {
-            ReleaseProvider::episode_streams(&state.service.dhakaflix_client, id, season, episode).await
-        }
-        ProviderKind::Addons => Err(ProviderError::Unavailable(
-            "Addon streams require an installed addon configuration.".to_string(),
-        )),
-    }
+    state.service.episode_streams(provider, id, season, episode).await
 }
 
 async fn playback(
@@ -314,12 +291,9 @@ async fn playback(
     let max_height = Some(release.resolution_u64()).filter(|height| *height > 0);
 
     let source: PlaybackSource = if provider == ProviderKind::FourKHdHub {
-        let client = state.service.fourk_client.as_ref().ok_or_else(|| {
-            api_error(StatusCode::BAD_GATEWAY, "4KHDHub is unavailable.")
-        })?;
-        match timeout(Duration::from_secs(20), client.resolve_release(release, ResolutionIntent::Playback)).await {
+        match timeout(Duration::from_secs(20), state.service.resolve_fourk_release(release, ResolutionIntent::Playback)).await {
             Ok(Ok(source)) => source,
-            Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.to_string())),
+            Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.user_message(provider))),
             Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Playback source resolution timed out.")),
         }
     } else {
@@ -374,12 +348,9 @@ async fn stream_proxy(
     let max_height = Some(release.resolution_u64()).filter(|height| *height > 0);
 
     let source: PlaybackSource = if provider == ProviderKind::FourKHdHub {
-        let client = state.service.fourk_client.as_ref().ok_or_else(|| {
-            api_error(StatusCode::BAD_GATEWAY, "4KHDHub is unavailable.")
-        })?;
-        match timeout(Duration::from_secs(20), client.resolve_release(release, ResolutionIntent::Playback)).await {
+        match timeout(Duration::from_secs(20), state.service.resolve_fourk_release(release, ResolutionIntent::Playback)).await {
             Ok(Ok(source)) => source,
-            Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.to_string())),
+            Ok(Err(error)) => return Err(api_error(StatusCode::BAD_GATEWAY, error.user_message(provider))),
             Err(_) => return Err(api_error(StatusCode::GATEWAY_TIMEOUT, "Playback source resolution timed out.")),
         }
     } else {
