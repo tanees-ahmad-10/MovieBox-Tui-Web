@@ -28,6 +28,7 @@ struct AppState {
 struct SearchQuery {
     q: String,
     page: Option<usize>,
+    provider: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +68,18 @@ struct HealthResponse {
     ok: bool,
     service: &'static str,
     upstream: &'static str,
+    upstream_version: &'static str,
+    providers_available: usize,
+    providers_checked: usize,
+    providers: Vec<ProviderHealth>,
+}
+
+#[derive(Serialize)]
+struct ProviderHealth {
+    provider: String,
+    available: bool,
+    result_count: usize,
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -118,12 +131,20 @@ fn parse_provider(value: &str) -> Result<ProviderKind, (StatusCode, Json<serde_j
     ProviderKind::parse(value).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Unknown provider."))
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        ok: true,
-        service: "moviebox-web-engine",
-        upstream: "MovieBox-Tui Rust library",
-    })
+async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let checks = ProviderKind::ENABLED.into_iter().map(|provider| {
+        let service = state.service.clone();
+        async move {
+            match timeout(Duration::from_secs(10), service.search_typed(provider, "Inception", 1)).await {
+                Ok(Ok(items)) => ProviderHealth { provider: provider.cache_key().to_string(), available: true, result_count: items.len(), error: None },
+                Ok(Err(error)) => ProviderHealth { provider: provider.cache_key().to_string(), available: false, result_count: 0, error: Some(error.to_string()) },
+                Err(_) => ProviderHealth { provider: provider.cache_key().to_string(), available: false, result_count: 0, error: Some("Provider health probe timed out".to_string()) },
+            }
+        }
+    });
+    let providers = futures::future::join_all(checks).await;
+    let providers_available = providers.iter().filter(|p| p.available).count();
+    Json(HealthResponse { ok: providers_available > 0, service: "moviebox-web-engine", upstream: "MovieBox-Tui Rust library", upstream_version: "0.1.32", providers_available, providers_checked: providers.len(), providers })
 }
 
 async fn search(
@@ -139,8 +160,12 @@ async fn search(
     }
 
     let page = params.page.unwrap_or(1).clamp(1, 100);
+    let selected_provider = match params.provider.as_deref() {
+        Some(value) => ProviderKind::parse(value).filter(|provider| ProviderKind::ENABLED.contains(provider)).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Select a supported provider."))?,
+        None => ProviderKind::MovieBox,
+    };
     let mut tasks = Vec::new();
-    for provider in ProviderKind::ENABLED {
+    for provider in [selected_provider] {
         let service = state.service.clone();
         let q = query.clone();
         tasks.push(async move {
